@@ -14,4 +14,7 @@ test("map stage keeps source labels, conditions/counter-signals and existing lin
   assert.match(MAP_SYSTEM, /\[연결 가설\]/);
   assert.match(MAP_SYSTEM, /새 가설을 만들지 말고/);
   assert.match(MAP_SYSTEM, /같은 \[번호\]로 줄을 나눠/);
+  // Length guidance keeps a 30~40-article batch within the output cap (and cost) without dropping parts.
+  assert.match(MAP_SYSTEM, /한 줄은 200자 안팎/);
+  assert.match(MAP_SYSTEM, /수치·주체·출처 성격은 빼지 않고/);
 });

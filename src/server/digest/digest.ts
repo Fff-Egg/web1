@@ -15,6 +15,9 @@ import {
   hasLLM,
   ANALYSIS_MODEL,
   FILTER_MODEL,
+  claudeMaxTokens,
+  complete,
+  providerFor,
 } from "../analysis/anthropic.js";
 import {
   completeDigestStage,
@@ -22,7 +25,9 @@ import {
   digestFinalTokenBudget,
   digestThinkingMode,
   DIGEST_FINAL_THINKING_TOKEN_FLOOR,
+  isOutputLimitFailure,
   newModelTrace,
+  type CompleteFn,
   type DigestCleanupGate,
   type ModelTrace,
 } from "./modelPipeline.js";
@@ -373,6 +378,22 @@ const MAP_MAX_CHARS = (): number => Math.max(10_000, Number(process.env.DIGEST_M
 const MAP_MAX_TOKENS = (): number => Number(process.env.DIGEST_MAP_TOKENS ?? 12000);
 const MAP_RETRY_TOKENS = (): number =>
   Number(process.env.DIGEST_MAP_RETRY_TOKENS ?? MAP_MAX_TOKENS() * 2);
+/**
+ * Claude map ceiling, independent of DeepSeek-era DIGEST_MAP_TOKENS (often 8000,
+ * which Claude's 16K floor turned into 16K for both the call and its "doubled"
+ * retry). A 30~40-article batch with labels/conditions/hypotheses needs ~20K.
+ * A cap, not a target: only generated tokens are billed.
+ */
+export const CLAUDE_MAP_MAX_TOKENS = 32_000;
+/** 40 → 20 → 10 → 5 articles: halve a batch whose answer still hits the cap. */
+const MAP_SPLIT_MAX_DEPTH = 3;
+export function mapTokenBudget(model: string, thinking: AnalysisConfig["digestMapThinking"], retry = false): number {
+  const configured = retry ? MAP_RETRY_TOKENS() : MAP_MAX_TOKENS();
+  if (providerFor(model) === "anthropic") {
+    return claudeMaxTokens(Math.max(configured, retry ? CLAUDE_MAP_MAX_TOKENS * 2 : CLAUDE_MAP_MAX_TOKENS));
+  }
+  return thinkingTokenBudget(configured, thinking);
+}
 const MAP_CONCURRENCY = 3;
 /** Actual size of title + filter summary + the complete prepared reading. */
 function itemSize(it: Pick<DigestItem, "title" | "body" | "summary">): number {
@@ -447,47 +468,81 @@ export const MAP_SYSTEM =
   "- 조건/반론: 원문·요약에 있는 핵심 전제·조건·한계·반론·반대 신호가 있으면 짧게 남기고, 없으면 이 부분은 생략한다.\n" +
   "- [연결 가설]: 입력 요약에 '연결 가설'이 있으면 가장 중요한 하나를 짧게 옮긴다. 새 가설을 만들지 말고 사실처럼 쓰지 않는다. 없으면 생략한다.\n" +
   "- 한 글에 서로 다른 사건이 여러 개면 합치지 말고 같은 [번호]로 줄을 나눠 모두 남긴다.\n" +
+  "- 길이: 글마다 보통 1~2줄, 한 줄은 200자 안팎으로 짧게 쓴다. 사건이 여러 개인 글만 사건마다 한 줄씩 늘린다. " +
+  "줄이더라도 수치·주체·출처 성격은 빼지 않고, 조건/반론·연결 가설은 짧은 구로 쓴다.\n" +
   "번호는 입력에 적힌 [N]을 그대로 쓴다(새로 매기지 마라). 제목·URL은 쓰지 않는다. " +
   "이 출력은 2단계 종합의 유일한 입력이 되므로, 여러 글의 의견을 종합하지 말고 투자 판단에 쓰일 구체 정보(수치·날짜·주체·조건·근거)와 " +
   "출처 성격·반론을 보존하는 데 집중한다.";
 
-/** Map stage: partial-summarize each chunk (bounded concurrency), keeping global [N]s. */
-export async function mapStage(rows: DigestItem[], chunks: number[][], model: string, trace: ModelTrace, configuredThinking?: AnalysisConfig["digestMapThinking"], configuredEffort?: AnalysisConfig["digestMapEffort"]): Promise<string[]> {
+/**
+ * Map stage: partial-summarize each chunk (bounded concurrency), keeping global [N]s.
+ * A batch whose answer hits the output cap is split in half and re-summarized
+ * (sequentially, up to MAP_SPLIT_MAX_DEPTH) instead of resending the same input;
+ * a sub-batch that still fails becomes an explicit placeholder for its own numbers
+ * only, so one oversized batch no longer drops 30~40 articles from the report.
+ */
+export async function mapStage(
+  rows: DigestItem[],
+  chunks: number[][],
+  model: string,
+  trace: ModelTrace,
+  configuredThinking?: AnalysisConfig["digestMapThinking"],
+  configuredEffort?: AnalysisConfig["digestMapEffort"],
+  invoke: CompleteFn = complete,
+): Promise<string[]> {
   const thinking = digestThinkingMode(model, "map", configuredThinking);
   const partials = new Array<string>(chunks.length);
-  const failed: number[] = [];
+  const failed: string[] = [];
+  let succeededUnits = 0;
   let failureCause: unknown;
-  const runOne = async (ci: number) => {
-    const body = chunks[ci].map((i) => renderItem(rows[i], i + 1)).join("\n\n---\n\n");
+  const runUnit = async (indices: number[], depth: number, label: string): Promise<string> => {
+    const body = indices.map((i) => renderItem(rows[i], i + 1)).join("\n\n---\n\n");
+    const canSplit = indices.length > 1 && depth < MAP_SPLIT_MAX_DEPTH;
     try {
-      partials[ci] = await completeDigestStage(
+      const text = await completeDigestStage(
         {
           model,
           system: MAP_SYSTEM,
-          user: `전체 ${rows.length}건 중 이 묶음 ${chunks[ci].length}건:\n\n${body}`,
-          maxTokens: thinkingTokenBudget(MAP_MAX_TOKENS(), thinking),
+          user: `전체 ${rows.length}건 중 이 묶음 ${indices.length}건:\n\n${body}`,
+          maxTokens: mapTokenBudget(model, thinking),
           thinking,
           effort: configuredEffort,
         },
-        { stage: "map", retryMaxTokens: thinkingTokenBudget(MAP_RETRY_TOKENS(), thinking) },
+        { stage: "map", retryMaxTokens: mapTokenBudget(model, thinking, true), splitOnOutputLimit: canSplit },
         trace,
+        invoke,
       );
+      succeededUnits++;
+      return text;
     } catch (err) {
-      // 청크 하나가 죽어도 나머지는 살린다. 단 **구멍을 숨기지 않는다** — 2단계 종합에
+      const nums = indices.map((i) => i + 1);
+      if (canSplit && isOutputLimitFailure(err)) {
+        const mid = Math.ceil(indices.length / 2);
+        console.warn(
+          `[digest:${trace.runId}] 묶음 ${label} 출력 한도 초과([${nums[0]}]~[${nums[nums.length - 1]}]) — ` +
+            `같은 입력 재전송 대신 ${mid}+${indices.length - mid}건으로 나눠 다시 정리`,
+        );
+        // Sequential halves keep the input-token burst within the map concurrency.
+        const left = await runUnit(indices.slice(0, mid), depth + 1, `${label}a`);
+        const right = await runUnit(indices.slice(mid), depth + 1, `${label}b`);
+        return `${left.trim()}\n${right.trim()}`;
+      }
+      // 묶음 하나가 죽어도 나머지는 살린다. 단 **구멍을 숨기지 않는다** — 2단계 종합에
       // 실패 사실을 명시해, LLM이 없는 내용을 지어내거나 "입력이 비었다"고만 답하지 않게 한다.
-      failed.push(ci + 1);
+      failed.push(label);
       failureCause ??= err;
-      const nums = chunks[ci].map((i) => i + 1);
-      console.error(`[digest] 묶음 ${ci + 1} 요약 실패([${nums[0]}]~[${nums[nums.length - 1]}]):`, err);
-      partials[ci] = `(이 묶음 ${chunks[ci].length}건은 1단계 요약에 실패해 내용이 없습니다. 번호 [${nums.join("], [")}] — 이 번호들은 인용하지 마세요.)`;
+      console.error(`[digest] 묶음 ${label} 요약 실패([${nums[0]}]~[${nums[nums.length - 1]}]):`, err);
+      return `(이 묶음 ${indices.length}건은 1단계 요약에 실패해 내용이 없습니다. 번호 [${nums.join("], [")}] — 이 번호들은 인용하지 마세요.)`;
     }
   };
   for (let i = 0; i < chunks.length; i += MAP_CONCURRENCY) {
     await Promise.all(
-      chunks.slice(i, i + MAP_CONCURRENCY).map((_, j) => runOne(i + j)),
+      chunks.slice(i, i + MAP_CONCURRENCY).map(async (_, j) => {
+        partials[i + j] = await runUnit(chunks[i + j], 0, String(i + j + 1));
+      }),
     );
   }
-  if (failed.length === chunks.length) {
+  if (succeededUnits === 0) {
     // 전부 실패면 종합할 재료가 없다 — 쓸모없는 리포트를 저장하느니 명확히 실패시킨다.
     throw new Error(`다이제스트 1단계 요약이 전부 실패했습니다(${chunks.length}개 묶음). 위 [digest]·[llm] 로그에서 원인을 확인하세요.`, { cause: failureCause });
   }

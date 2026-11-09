@@ -1,4 +1,5 @@
 import type { LlmCallDiagnostics } from "../../shared/llmDiagnostics.js";
+import { isLlmOutputLimitError } from "../analysis/llmErrors.js";
 import { THINKING_TOKEN_FLOOR, thinkingTokenBudget } from "../../shared/deepseekModels.js";
 import {
   claudeMaxTokens,
@@ -36,6 +37,16 @@ export interface ModelAttemptFailure {
   at: string;
   elapsedMs?: number;
   diagnostics?: LlmCallDiagnostics;
+  /**
+   * "split": this map attempt hit the output cap and its batch was split in half
+   * and re-summarized instead of resending the same input. Not an exhausted unit.
+   */
+  resolution?: "split";
+}
+
+/** The answer hit its output cap (Claude `max_tokens` / OpenAI `finish_reason=length`). */
+export function isOutputLimitFailure(err: unknown): boolean {
+  return isLlmOutputLimitError(err) || /finish_reason=length/.test(err instanceof Error ? err.message : String(err));
 }
 
 /**
@@ -248,12 +259,14 @@ function noteFailure(
   attempt: number,
   elapsedMs: number,
   diagnostics?: LlmCallDiagnostics,
+  resolution?: ModelAttemptFailure["resolution"],
 ): void {
   const step = trace.stages[stage];
   step.errors.push({
     attempt,
     elapsedMs,
     ...(diagnostics ? { diagnostics } : {}),
+    ...(resolution ? { resolution } : {}),
     phase,
     model: resolveModel(opts.model),
     ...(opts.maxTokens ? { maxTokens: opts.maxTokens } : {}),
@@ -289,6 +302,13 @@ export interface DigestCallPolicy {
   retryPrimary?: boolean;
   /** Token budget for a same-model retry after output exhaustion. */
   retryMaxTokens?: number;
+  /**
+   * Map batches with more than one article: when the first answer hits its output
+   * cap, rethrow at once (no same-input retry, not counted as an exhausted unit) so
+   * the caller can split the batch. Resending the same batch under the same cap
+   * fails the same way and bills the whole input and output twice.
+   */
+  splitOnOutputLimit?: boolean;
 }
 
 /**
@@ -325,7 +345,8 @@ export async function completeDigestStage(
       return result;
     } catch (error) {
       const elapsedMs = Math.round(performance.now() - start);
-      noteFailure(trace, policy.stage, phase, call, error, attempt, elapsedMs, diagnostics);
+      const resolution = phase === "initial" && policy.splitOnOutputLimit && isOutputLimitFailure(error) ? "split" as const : undefined;
+      noteFailure(trace, policy.stage, phase, call, error, attempt, elapsedMs, diagnostics, resolution);
       console.warn(`${label} llm_failure ${JSON.stringify({ kind: classifyDigestFailure(error), elapsedMs, diagnostics })}`);
       throw error;
     }
@@ -375,6 +396,7 @@ export async function completeDigestStage(
     noteSuccess(trace, policy.stage, primary, false);
     return text;
   } catch (firstErr) {
+    if (policy.splitOnOutputLimit && isOutputLimitFailure(firstErr)) throw firstErr;
     if (policy.retryPrimary === false) {
       return invokeFallback(firstErr, initial, 1);
     }

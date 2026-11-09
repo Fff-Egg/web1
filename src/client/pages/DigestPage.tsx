@@ -843,6 +843,8 @@ function ModelBadge({ meta }: { meta: unknown }) {
     at?: string;
     elapsedMs?: number;
     diagnostics?: LlmCallDiagnostics;
+    /** "split": the batch was halved and re-summarized instead of failing. */
+    resolution?: "split";
   };
   type StageTrace = {
     configured?: string;
@@ -963,6 +965,7 @@ function ModelBadge({ meta }: { meta: unknown }) {
                     {e.maxTokens ? ` · 최대 ${e.maxTokens.toLocaleString()}토큰` : ""}
                     {e.thinking ? ` · Thinking ${e.thinking === "enabled" ? "ON" : "OFF"}` : ""}
                     {` — ${failureLabel(e.kind)}`}
+                    {e.resolution === "split" ? " → 묶음을 반으로 나눠 다시 정리함(이 시도는 실패로 세지 않음)" : ""}
                   </p>
                   {e.detail && <code className="mt-0.5 block break-all text-[10px] opacity-70">{e.detail}</code>}
                   <LlmDiagnosticsPanel diagnostics={e.diagnostics} runId={t.runId} elapsedMs={e.elapsedMs} />
