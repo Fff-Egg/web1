@@ -385,12 +385,18 @@ const MAP_RETRY_TOKENS = (): number =>
  * A cap, not a target: only generated tokens are billed.
  */
 export const CLAUDE_MAP_MAX_TOKENS = 32_000;
-/** 40 → 20 → 10 → 5 articles: halve a batch whose answer still hits the cap. */
+/**
+ * At most 3 halvings per top-level batch (40 → 20 → 10 → 5 along one path). The
+ * budget is shared by the whole batch, so a runaway answer costs at most 7 calls
+ * of ≤32K output instead of doubling at every level.
+ */
 const MAP_SPLIT_MAX_DEPTH = 3;
 export function mapTokenBudget(model: string, thinking: AnalysisConfig["digestMapThinking"], retry = false): number {
   const configured = retry ? MAP_RETRY_TOKENS() : MAP_MAX_TOKENS();
   if (providerFor(model) === "anthropic") {
-    return claudeMaxTokens(Math.max(configured, retry ? CLAUDE_MAP_MAX_TOKENS * 2 : CLAUDE_MAP_MAX_TOKENS));
+    // A malformed env ("8k", "8,000") is NaN: never let it drop Claude back to the 16K floor.
+    const usable = Number.isFinite(configured) && configured > 0 ? configured : 0;
+    return claudeMaxTokens(Math.max(usable, retry ? CLAUDE_MAP_MAX_TOKENS * 2 : CLAUDE_MAP_MAX_TOKENS));
   }
   return thinkingTokenBudget(configured, thinking);
 }
@@ -495,9 +501,9 @@ export async function mapStage(
   const failed: string[] = [];
   let succeededUnits = 0;
   let failureCause: unknown;
-  const runUnit = async (indices: number[], depth: number, label: string): Promise<string> => {
+  const runUnit = async (indices: number[], depth: number, label: string, budget: { splits: number }): Promise<string> => {
     const body = indices.map((i) => renderItem(rows[i], i + 1)).join("\n\n---\n\n");
-    const canSplit = indices.length > 1 && depth < MAP_SPLIT_MAX_DEPTH;
+    const canSplit = indices.length > 1 && depth < MAP_SPLIT_MAX_DEPTH && budget.splits < MAP_SPLIT_MAX_DEPTH;
     try {
       const text = await completeDigestStage(
         {
@@ -508,7 +514,12 @@ export async function mapStage(
           thinking,
           effort: configuredEffort,
         },
-        { stage: "map", retryMaxTokens: mapTokenBudget(model, thinking, true), splitOnOutputLimit: canSplit },
+        {
+          stage: "map",
+          retryMaxTokens: mapTokenBudget(model, thinking, true),
+          splitOnOutputLimit: canSplit,
+          retryOnOutputLimit: indices.length === 1,
+        },
         trace,
         invoke,
       );
@@ -522,9 +533,10 @@ export async function mapStage(
           `[digest:${trace.runId}] 묶음 ${label} 출력 한도 초과([${nums[0]}]~[${nums[nums.length - 1]}]) — ` +
             `같은 입력 재전송 대신 ${mid}+${indices.length - mid}건으로 나눠 다시 정리`,
         );
+        budget.splits++;
         // Sequential halves keep the input-token burst within the map concurrency.
-        const left = await runUnit(indices.slice(0, mid), depth + 1, `${label}a`);
-        const right = await runUnit(indices.slice(mid), depth + 1, `${label}b`);
+        const left = await runUnit(indices.slice(0, mid), depth + 1, `${label}a`, budget);
+        const right = await runUnit(indices.slice(mid), depth + 1, `${label}b`, budget);
         return `${left.trim()}\n${right.trim()}`;
       }
       // 묶음 하나가 죽어도 나머지는 살린다. 단 **구멍을 숨기지 않는다** — 2단계 종합에
@@ -538,7 +550,7 @@ export async function mapStage(
   for (let i = 0; i < chunks.length; i += MAP_CONCURRENCY) {
     await Promise.all(
       chunks.slice(i, i + MAP_CONCURRENCY).map(async (_, j) => {
-        partials[i + j] = await runUnit(chunks[i + j], 0, String(i + j + 1));
+        partials[i + j] = await runUnit(chunks[i + j], 0, String(i + j + 1), { splits: 0 });
       }),
     );
   }

@@ -3,6 +3,8 @@ import test, { afterEach, beforeEach } from "node:test";
 import { mapStage, mapTokenBudget, CLAUDE_MAP_MAX_TOKENS } from "../src/server/digest/digest.js";
 import { newModelTrace } from "../src/server/digest/modelPipeline.js";
 import { LlmOutputLimitError } from "../src/server/analysis/llmErrors.js";
+import { LlmProviderError } from "../src/server/analysis/providerError.js";
+import { digestCleanupGate } from "../src/server/digest/modelPipeline.js";
 import type { CompleteOpts } from "../src/server/analysis/anthropic.js";
 
 const keys = ["ANTHROPIC_API_KEY", "LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL", "DIGEST_MAP_TOKENS", "DIGEST_MAP_RETRY_TOKENS"] as const;
@@ -70,13 +72,44 @@ test("only the sub-batch that still fails becomes a placeholder; a lone article 
   assert.equal(trace.stages.map.failures, 1);
 });
 
-test("splitting is bounded: an always-truncating 16-article batch stops after 3 halvings", async () => {
-  let calls = 0;
+test("splitting spend is bounded per batch: an always-truncating batch costs at most 7 calls at 32K", async () => {
+  const caps: number[] = [];
+  const trace = newModelTrace(MODEL, "claude-opus-5-5");
   await assert.rejects(mapStage(rows(16), [Array.from({ length: 16 }, (_, i) => i)], MODEL,
-    newModelTrace(MODEL, "claude-opus-5-5"), undefined, "low", async () => { calls++; throw cutOff(); }),
+    trace, undefined, "low", async call => { caps.push(call.maxTokens!); throw cutOff(); }),
   /1단계 요약이 전부 실패/);
-  // 16 → 8 → 4 → 2 (1+2+4 split attempts), then eight 2-article units with one retry each.
-  assert.equal(calls, 1 + 2 + 4 + 8 * 2);
+  // 16 → 8a → 4a → (2a, 2b) uses the 3-split budget; 4b and 8b are then not split, and
+  // multi-article units are never resent at 64K: 16, 8a, 4a, 2a, 2b, 4b, 8b.
+  assert.equal(caps.length, 7);
+  assert.ok(caps.every(cap => cap === CLAUDE_MAP_MAX_TOKENS), "no 64K resend of a multi-article batch");
+  assert.equal(trace.stages.map.failures, 4, "each lost sub-batch is one exhausted unit");
+});
+
+test("a transient failure whose retry then hits the cap is split and not counted as lost", async () => {
+  const sizes: number[] = [];
+  const trace = newModelTrace(MODEL, "claude-opus-5-5");
+  trace.stages.final.used.push(trace.stages.final.planned); // final succeeded, to read the gate
+  const [text] = await mapStage(rows(4), [[0, 1, 2, 3]], MODEL, trace, undefined, "low", async call => {
+    sizes.push(batchSize(call));
+    if (sizes.length === 1) throw new LlmProviderError(529, { category: "overloaded", param: null });
+    if (batchSize(call) > 2) throw cutOff();
+    return summarize(call);
+  });
+  assert.deepEqual(sizes, [4, 4, 2, 2]);
+  for (const n of [1, 2, 3, 4]) assert.match(text, new RegExp(`\\[${n}\\] \\[신뢰 보도\\] 정리 ${n}`));
+  const map = trace.stages.map;
+  assert.equal(map.failures, 0);
+  assert.deepEqual(map.errors.map(e => [e.phase, e.kind, e.resolution ?? null]),
+    [["initial", "provider_5xx", null], ["retry", "token_limit", "split"]]);
+  assert.deepEqual(digestCleanupGate(trace), { eligible: true, reason: "primary_final_success" });
+});
+
+test("a malformed DIGEST_MAP_TOKENS cannot drop Claude back to the 16K cap", () => {
+  for (const value of ["8k", "8,000", "abc", ""]) {
+    process.env.DIGEST_MAP_TOKENS = value;
+    assert.equal(mapTokenBudget(MODEL, undefined), CLAUDE_MAP_MAX_TOKENS, value);
+    assert.equal(mapTokenBudget(MODEL, undefined, true), CLAUDE_MAP_MAX_TOKENS * 2, value);
+  }
 });
 
 test("transient errors keep the single same-input retry (no split)", async () => {

@@ -309,6 +309,13 @@ export interface DigestCallPolicy {
    * fails the same way and bills the whole input and output twice.
    */
   splitOnOutputLimit?: boolean;
+  /**
+   * Same-input retry after an output-limit failure (default true). Map batches that
+   * can no longer be split set this false for multi-article units: a 3~5-article
+   * batch that overflows 32K is almost surely a runaway answer, and resending it at
+   * 64K would only bill more. A lone article keeps its one larger retry.
+   */
+  retryOnOutputLimit?: boolean;
 }
 
 /**
@@ -345,7 +352,7 @@ export async function completeDigestStage(
       return result;
     } catch (error) {
       const elapsedMs = Math.round(performance.now() - start);
-      const resolution = phase === "initial" && policy.splitOnOutputLimit && isOutputLimitFailure(error) ? "split" as const : undefined;
+      const resolution = phase !== "fallback" && policy.splitOnOutputLimit && isOutputLimitFailure(error) ? "split" as const : undefined;
       noteFailure(trace, policy.stage, phase, call, error, attempt, elapsedMs, diagnostics, resolution);
       console.warn(`${label} llm_failure ${JSON.stringify({ kind: classifyDigestFailure(error), elapsedMs, diagnostics })}`);
       throw error;
@@ -396,7 +403,10 @@ export async function completeDigestStage(
     noteSuccess(trace, policy.stage, primary, false);
     return text;
   } catch (firstErr) {
-    if (policy.splitOnOutputLimit && isOutputLimitFailure(firstErr)) throw firstErr;
+    if (isOutputLimitFailure(firstErr)) {
+      if (policy.splitOnOutputLimit) throw firstErr;
+      if (policy.retryOnOutputLimit === false) return invokeFallback(firstErr, initial, 1);
+    }
     if (policy.retryPrimary === false) {
       return invokeFallback(firstErr, initial, 1);
     }
@@ -416,6 +426,9 @@ export async function completeDigestStage(
       noteSuccess(trace, policy.stage, primary, false);
       return text;
     } catch (secondErr) {
+      // A transient first failure whose retry then hit the cap: let the caller split
+      // (not an exhausted unit), exactly like an output limit on the first attempt.
+      if (policy.splitOnOutputLimit && isOutputLimitFailure(secondErr)) throw secondErr;
       return invokeFallback(secondErr, retry, 2);
     }
   }
