@@ -9,6 +9,7 @@ import { recordProviderUsage, tokenCount } from "./providerUsage.js";
 import { LlmOutputLimitError } from "./llmErrors.js";
 import { diagnoseProviderError, LlmProviderError } from "./providerError.js";
 import { effortFor, isClaudeModel, type ClaudeEffort } from "../../shared/llmModels.js";
+import { llmCallEnded, llmCallStarted } from "./analysisWatch.js";
 
 let _client: Anthropic | null = null;
 
@@ -164,13 +165,46 @@ export interface CompleteOpts {
 
 /** Single-turn helper: system prompt + user content -> assistant text. */
 export async function complete(opts: CompleteOpts): Promise<string> {
-  if (providerFor(opts.model) === "openai-compatible") {
-    // Saved Settings may still carry Claude model ids while only an
-    // OpenAI-compatible host is configured; resolveModel maps those to LLM_MODEL.
-    const model = resolveModel(opts.model);
-    return completeOpenAI({ ...opts, model });
+  // Metadata for the stalled-analysis watchdog: which call is in flight, since when.
+  const context = currentLlmUsageContext();
+  const watch = llmCallStarted({ model: opts.model.trim(), stage: opts.usage?.stage ?? context.stage ?? "unknown",
+    articleId: opts.usage?.articleId ?? context.articleId ?? null });
+  try {
+    if (providerFor(opts.model) === "openai-compatible") {
+      // Saved Settings may still carry Claude model ids while only an
+      // OpenAI-compatible host is configured; resolveModel maps those to LLM_MODEL.
+      const model = resolveModel(opts.model);
+      return await completeOpenAI({ ...opts, model });
+    }
+    return await completeAnthropic(opts);
+  } finally {
+    llmCallEnded(watch);
   }
-  return completeAnthropic(opts);
+}
+
+/**
+ * Hard upper bound for one Claude call.
+ *
+ * ⚠️ The SDK `timeout` only covers the wait for response headers. Once a stream
+ * has started, nothing bounds it: a stream that never finishes would hold its
+ * article lock and the whole analysis batch forever (2026-12-08~19 운영: 11일간
+ * 분석 정지). 10분 + 출력 한도를 초당 20토큰으로 다 쓰는 시간 — far above normal
+ * generation speed (16K≈23분, 32K≈37분, 64K≈63분), so only a stuck call hits it.
+ * `CLAUDE_CALL_TIMEOUT_MIN` overrides it (minutes).
+ */
+export function claudeCallDeadlineMs(maxTokens: number): number {
+  const override = Number(process.env.CLAUDE_CALL_TIMEOUT_MIN);
+  if (process.env.CLAUDE_CALL_TIMEOUT_MIN?.trim() && Number.isFinite(override) && override > 0) return override * 60_000;
+  return 10 * 60_000 + Math.max(0, maxTokens) * 50;
+}
+
+/** A Claude call aborted at its deadline. Classified as a transient failure (retry, then hold). */
+export class LlmCallTimeoutError extends Error {
+  readonly code = "LLM_CALL_TIMEOUT";
+  constructor(model: string, deadlineMs: number) {
+    super(`LLM call timeout: ${model} 응답이 ${Math.round(deadlineMs / 60_000)}분 안에 끝나지 않아 중단했습니다.`);
+    this.name = "LlmCallTimeoutError";
+  }
 }
 
 /** Thinking shares max_tokens with the answer, so Claude calls get a generous ceiling.
@@ -276,12 +310,26 @@ async function attemptAnthropic(opts: CompleteOpts, useFallback: boolean): Promi
     probe.data.requestBytes = Buffer.byteLength(JSON.stringify(params));
     probe.data.stage = "awaiting_headers";
     let res: Anthropic.Beta.Messages.BetaMessage;
+    const deadlineMs = claudeCallDeadlineMs(maxTokens);
+    let timedOut = false;
+    let streamEvents = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       // Streaming avoids HTTP timeouts on long thinking/report generations.
       const { stream: _stream, ...streamParams } = params;
-      res = await getAnthropic().beta.messages.stream(streamParams).finalMessage();
+      const stream = getAnthropic().beta.messages.stream(streamParams);
+      stream.on("streamEvent", () => { streamEvents++; });
+      timer = setTimeout(() => { timedOut = true; stream.abort(); }, deadlineMs);
+      res = await stream.finalMessage();
     } catch (error) {
+      if (timedOut) {
+        // Event count tells "never started" (0) from "stalled mid-answer" (>0).
+        console.error(`[llm] 응답이 끝나지 않아 중단 (model=${model}, ${Math.round(deadlineMs / 60_000)}분 상한, 받은 이벤트 ${streamEvents}개)`);
+        throw new LlmCallTimeoutError(model, deadlineMs);
+      }
       throw anthropicFailure(error, probe, useFallback);
+    } finally {
+      clearTimeout(timer);
     }
     probe.data.stage = "validating_response";
     const usage = res.usage;

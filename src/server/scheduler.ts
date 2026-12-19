@@ -21,19 +21,58 @@ import { eq } from "drizzle-orm";
 import { db, hasDb } from "./db/client.js";
 import { settings } from "./db/schema.js";
 import { hasLLM } from "./analysis/anthropic.js";
+import { analysisBatchElapsed, analysisStall, analysisStallLimitMs } from "./analysis/analysisWatch.js";
 import { getStoredSnapshot, refreshMarketSnapshot } from "./market/index.js";
 
 let analysisTask: Promise<void> | null = null;
+let analysisTaskStartedAt = 0;
+let exiting = false;
+
+const mins = (ms: number) => Math.max(0, Math.round(ms / 60_000));
+
+/**
+ * Last resort for a hang whose cause is unknown (see analysis/analysisWatch.ts:
+ * 2026-12-08~19 운영에서 배치 하나가 11일 동안 끝나지 않아 분석이 전부 멈췄다).
+ * Log what is stuck, then exit so Railway's restart policy (On Failure, the
+ * default) starts a fresh process — the same thing a manual Restart did.
+ */
+function stalledAnalysisMessage(now = Date.now()): string | null {
+  if (!analysisTask) return null;
+  const stall = analysisStall(now);
+  if (stall) {
+    return `자동 분석이 ${mins(stall.idleMs)}분째 진전 없이 멈춰 있습니다(배치 시작 ${mins(stall.runningMs)}분 전). 진행 중: ${stall.detail}`;
+  }
+  const limit = analysisStallLimitMs();
+  // Stuck before the batch even started (settings read etc.): no batch is tracked yet.
+  if (limit && !analysisBatchElapsed(now) && now - analysisTaskStartedAt >= limit) {
+    return `자동 분석 작업이 ${mins(now - analysisTaskStartedAt)}분째 배치를 시작하지 못하고 있습니다(설정 읽기 등 준비 단계)`;
+  }
+  return null;
+}
+
+function exitIfAnalysisStalled(): boolean {
+  if (exiting) return true;
+  const message = stalledAnalysisMessage();
+  if (!message) return false;
+  exiting = true;
+  console.error(`[scheduler] ${message}. 서버를 종료해 재시작으로 복구합니다 — Railway가 자동으로 다시 띄웁니다.`);
+  setTimeout(() => process.exit(1), 1_000);
+  return true;
+}
 
 async function runScheduledAnalysis(opts: { drain?: boolean; reason: string }): Promise<void> {
   if (analysisTask) {
+    if (exitIfAnalysisStalled()) return;
     if (!opts.drain) {
-      console.log(`[scheduler] analyze ${opts.reason}: 이전 분석이 아직 실행 중이라 이번 호출은 건너뜁니다.`);
+      const elapsed = analysisBatchElapsed();
+      const since = elapsed ? ` (배치 ${mins(elapsed.runningMs)}분째, 마지막 진행 ${mins(elapsed.idleMs)}분 전)` : "";
+      console.log(`[scheduler] analyze ${opts.reason}: 이전 분석이 아직 실행 중이라 이번 호출은 건너뜁니다${since}.`);
       return;
     }
     console.log(`[scheduler] analyze ${opts.reason}: 실행 중인 배치를 기다린 뒤 적체 처리를 시작합니다.`);
     await analysisTask;
   }
+  analysisTaskStartedAt = Date.now();
   const task = (async () => {
     await refreshAnalysisFilterProviderHint();
     const maxRounds = opts.drain

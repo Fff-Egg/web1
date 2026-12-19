@@ -7,7 +7,14 @@
 > `docs/fear-indicators.md`(K-공포지수·US 진입신호 지표 상세)에 자족적으로 정리돼 있다. 이 CLAUDE.md의
 > §0 이후는 세션 인수인계·주의사항·세부 구현 노트다.
 
-## 최신 인수인계 — 2026-11-04 Claude API 전환 (모델·추론 강도 드롭다운)
+## 최신 인수인계 — 2026-12-19 자동 분석 11일 정지 (멈춤 감시 추가)
+
+- **증상**: 피드 중요·검토 0건, 「분석(수동)」 탭엔 미분석 글이 쌓임. Railway 로그에 15분마다 `[scheduler] analyze interval: 이전 분석이 아직 실행 중이라 이번 호출은 건너뜁니다.`, 낮분은 `no eligible inputs, skipping`. Console 비용 그래프는 **12/8(UTC)부터 API 사용 0**, 잔액 $151.74 — 크레딧 문제 아님(빨간 배너 없음). 수집은 정상(`inserted=…`). 배포(11/10) 이후 재시작이 없어 끝나지 않은 배치 하나가 `analysisTask`/`activeAnalysis`를 11일 붙잡았다.
+- **원인(추정, 확정 아님)**: SDK `timeout`은 응답 헤더까지만 적용돼, 시작된 Claude 스트림이 끝나지 않으면 `finalMessage()`가 무기한 대기 → 글 잠금·배치 전체가 멈춤. Node fetch(undici)의 무응답 5분 제한은 바이트(ping 포함)가 오면 걸리지 않는다. 운영 로그가 7일치뿐이라 12/8 당시 어느 호출이 멈췄는지는 확인 못 함. 잠금·DB 등 다른 대기 가능성도 배제하지 못해 두 겹으로 막음.
+- **수정**: ① Claude 호출마다 상한 `claudeCallDeadlineMs`(10분 + max_tokens×50ms: 16K≈23분, 32K≈37분, 64K≈63분, `CLAUDE_CALL_TIMEOUT_MIN`으로 덮어쓰기) — 넘으면 `stream.abort()` → `LlmCallTimeoutError`(재시도 분류 `transient`: 30분→2시간, 3회 보류; 다이제스트 분류 `timeout`). 로그 `[llm] 응답이 끝나지 않아 중단 (… 받은 이벤트 N개)`. ② `analysis/analysisWatch.ts`: 배치 시작·글 단계·진행 중 LLM 호출을 메타데이터로 추적(프롬프트 없음). 배치가 **60분 동안 글 하나·호출 하나도 끝내지 못하면**(`ANALYSIS_STALL_MINUTES`, 최소 15, 0=끔) 스케줄러가 무엇이 걸렸는지 `[scheduler] 자동 분석이 N분째 진전 없이 멈춰 있습니다 … 진행 중: 글 #… / 모델 단계 호출(…분째)`를 남기고 `process.exit(1)` → Railway 재시작 정책(기본 On Failure)이 다시 띄움. 재시작 시 그 글의 예약 시도가 1회로 세져 같은 글이 반복해 막으면 3회 뒤 보류. 건너뜀 로그에 `(배치 N분째, 마지막 진행 M분 전)` 추가. health `claude-call-deadline`, `analysis-stall-restart`. 테스트 `tests/analysisStall.test.ts` 4개 포함 310/310.
+- **운영 조치 안내**: 재배포(= 재시작)로 분석 재개. 재개 시 12/8 이후 쌓인 미분석 글이 새 분석 시각으로 오늘 피드·다이제스트에 섞이므로 Settings → 재시도 관리 → 「밀린 미분석 글 정리」(기준일 오늘)를 먼저 권함. X 소스 19(@CoffeeStocksGuy)·43(@galnom_collect)은 `User not found` — 계정명 변경/삭제 가능성(쿠키 문제면 다른 X 소스도 실패). 수집 로그가 tick마다 2줄인 것은 X 수집이 15분을 넘겨 이전 수집과 겹치는 것으로 보임(미조치, 겹쳐도 중복 저장은 고유키로 막힘).
+
+## 이전 인수인계 — 2026-11-04 Claude API 전환 (모델·추론 강도 드롭다운)
 
 - **배경·결정**: 사용자가 Claude **Ultra** 플랜(월 Claude API 크레딧 $200, 이월 없음, 소진 시 다음 결제주기까지 API 요청 거부·플랜 과금 없음 — 공식 문서 확인)으로 바꿔 LLM을 Claude로 옮김. 사용자가 고른 기본 조합은 **선별 Sonnet 5.5 + 보고서 Opus 5.5**, 크레딧 소진 시 **멈추고 화면 알림**(DeepSeek 자동 대체 안 함). DeepSeek 키·경로는 유지(단계별 혼용 가능).
 - **공급자 = 모델 ID로 결정**(`anthropic.ts providerFor`): `claude-*` + `ANTHROPIC_API_KEY` → Claude API, 그 외 → OpenAI 호환(DeepSeek). Anthropic 키 없이 DeepSeek만 있으면 예전처럼 `claude-*`를 `LLM_MODEL`로 치환. 기본 모델(설정·env 없음, DeepSeek 미설정): 선별 `claude-sonnet-5-5`, 최종 `claude-opus-5-5`.

@@ -21,6 +21,7 @@ import {
 import { needsSourceReview, sourceReviewSummary } from "../../shared/sourceReview.js";
 import { thinkingTokenBudget } from "../../shared/deepseekModels.js";
 import { prepareStoredArticle } from "../repo/articleContent.js";
+import { analysisBatchFinished, analysisBatchStarted, articleDone, articleStage } from "./analysisWatch.js";
 import { isLlmOutputLimitError } from "./llmErrors.js";
 import { analysisConfigFingerprint, correctedFilterTokenLimit, filterTokenLimit } from "./retryPolicy.js";
 import { analysisRetryEligible, clearAnalysisFailure, getAnalysisPause, markAnalysisFilterCorrection, matchingAnalysisRetry, recordAnalysisFailure, reserveAnalysisAttempt, resetAnalysisRetry } from "../repo/analysisRetry.js";
@@ -349,9 +350,10 @@ let activeAnalysis: Promise<{ analyzed: number; relevant: number; errors: number
 /** CLI/manual/scheduled callers share one batch in this process. */
 export function runAnalysis(opts: { oldestFirst?: boolean } = {}) {
   if (activeAnalysis) return activeAnalysis;
+  analysisBatchStarted();
   const task = runAnalysisBatch(opts);
   activeAnalysis = task;
-  void task.finally(() => { if (activeAnalysis === task) activeAnalysis = null; }).catch(() => {});
+  void task.finally(() => { if (activeAnalysis === task) { activeAnalysis = null; analysisBatchFinished(); } }).catch(() => {});
   return task;
 }
 
@@ -373,8 +375,9 @@ export function runArticleAnalysis(articleId: number): Promise<{ analyzed: numbe
     await resetAnalysisRetry(articleId, { preservePause: true });
     return runAnalysisBatch({ articleId, ignorePause: true });
   });
+  analysisBatchStarted();
   activeAnalysis = task;
-  void task.finally(() => { if (activeAnalysis === task) activeAnalysis = null; }).catch(() => {});
+  void task.finally(() => { if (activeAnalysis === task) { activeAnalysis = null; analysisBatchFinished(); } }).catch(() => {});
   return task.then(result => ({ ...result, busy: false }));
 }
 
@@ -433,6 +436,7 @@ async function runAnalysisBatch(
     let failureArticle = article;
     let filterCorrected = retry?.filterCorrected ?? false;
     let reservedAttempts = 0;
+    articleStage(article.id, "준비(원문 보강·긴 글 읽기)");
     try {
       const prepared = await prepareStoredArticle(article.id, cfg, false, async current => {
         failureArticle = current;
@@ -441,6 +445,7 @@ async function runAnalysisBatch(
         filterCorrected = reservation.filterCorrected;
       });
       failureArticle = prepared.article;
+      articleStage(article.id, "1차 선별");
       const analysisArticle = needsSourceReview(prepared.article) ? prepared.article : { ...prepared.article, body: prepared.text };
       const {
         relevant: isRelevant,
@@ -507,6 +512,8 @@ async function runAnalysisBatch(
         rateLimited = true;
         console.error("[analyze] retry state could not be saved; remaining batch stopped.");
       }
+    } finally {
+      articleDone(article.id);
     }
   };
 
