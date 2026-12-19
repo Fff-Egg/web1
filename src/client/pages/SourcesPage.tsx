@@ -222,12 +222,12 @@ export function SourcesPage() {
                     </div>
                     <div className="truncate font-mono text-xs text-slate-400">{s.identifier}</div>
                     {s.lastError && (
-                      <div className="truncate text-xs text-red-500">⚠ {s.lastError}</div>
+                      <div className="break-words text-xs text-red-500">⚠ {s.lastError}</div>
                     )}
                     {collectMsg[s.id] && (
                       <div
                         className={
-                          "truncate text-xs " +
+                          "break-words text-xs " +
                           (collectMsg[s.id].startsWith("✓") ? "text-green-600" : "text-red-500")
                         }
                       >

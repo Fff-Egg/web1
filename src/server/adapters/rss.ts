@@ -4,10 +4,33 @@ import type { NormalizedArticle } from "./types.js";
 // Some feeds (Naver, Substack) reject the default node UA.
 const BROWSER_UA = "Mozilla/5.0 (compatible; FeedWatchBot/0.1; +https://example.com/bot)";
 
+/**
+ * rss-parser's default `Accept: application/rss+xml` alone is rejected by servers
+ * that serve feeds as text/xml or application/xml — Tistory answers HTTP 406
+ * (2026-12: a tistory.com blog failed every collection). Accept what feed
+ * readers accept; the response is still validated by parsing it as a feed.
+ */
+export const FEED_ACCEPT = "application/rss+xml, application/atom+xml, application/xml;q=0.9, text/xml;q=0.9, */*;q=0.8";
+
 const parser = new Parser({
   timeout: 20_000,
-  headers: { "User-Agent": BROWSER_UA },
+  headers: { "User-Agent": BROWSER_UA, Accept: FEED_ACCEPT },
 });
+
+/**
+ * Platforms whose feed lives at one fixed, documented path even when the page
+ * declares no <link rel="alternate"> (Tistory skins often omit it). Not a guess:
+ * every Tistory blog serves its feed at /rss. Returns null for other hosts.
+ */
+export function knownPlatformFeedUrl(pageUrl: string): string | null {
+  try {
+    const url = new URL(pageUrl);
+    if (/(^|\.)tistory\.com$/i.test(url.hostname) && url.hostname.toLowerCase() !== "www.tistory.com") {
+      return `${url.protocol}//${url.host}/rss`;
+    }
+  } catch { /* not a URL */ }
+  return null;
+}
 
 export interface FetchRssOpts {
   maxItems?: number;
@@ -67,8 +90,8 @@ const COMMON_FEED_PATHS = ["feed/", "rss", "rss.xml", "atom.xml", "index.xml", "
  * and a genuinely feedless URL would otherwise re-probe every cycle.
  */
 export async function probeFeedUrl(pageUrl: string): Promise<string | null> {
-  // 1) Authoritative: the page's own autodiscovery <link>.
-  const declared = await discoverFeedUrl(pageUrl).catch(() => null);
+  // 1) Authoritative: the page's own autodiscovery <link>, or the platform's fixed path.
+  const declared = (await discoverFeedUrl(pageUrl).catch(() => null)) ?? knownPlatformFeedUrl(pageUrl);
   if (declared) return declared;
 
   // 2) Guess conventional locations (WordPress-relative + origin-based).
@@ -108,7 +131,7 @@ async function loadFeed(
     return await parser.parseURL(feedUrl);
   } catch (err) {
     if (autodiscover) {
-      const real = await discoverFeedUrl(feedUrl).catch(() => null);
+      const real = (await discoverFeedUrl(feedUrl).catch(() => null)) ?? knownPlatformFeedUrl(feedUrl);
       if (real && real !== feedUrl) return parser.parseURL(real);
       throw new Error(
         "RSS 피드를 찾지 못했습니다. 입력한 주소가 RSS가 아니라 웹페이지(HTML)일 수 있어요. " +
